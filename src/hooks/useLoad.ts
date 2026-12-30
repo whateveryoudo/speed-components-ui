@@ -15,18 +15,38 @@ import {
   unref,
   watch,
   inject,
+  onMounted,
 } from "vue";
 
 import { uniqBy, merge } from "lodash-es";
 import { SPEED_COMPONENTS_CONFIG_TOKEN } from "../tokens";
 import { currentConfig, type GlobalConfig } from "../config";
-type OptionsType = {
+export interface TablePageParam {
+  current?: number;
+  pageSize?: number;
+}
+
+export type TableFilterValue = (string | number | boolean)[] | null;
+
+export interface TableSorterParam {
+  field?: string | number | (string | number)[];
+  order?: "ascend" | "descend" | null;
+}
+
+export interface TableChangeExtra {
+  action?: "paginate" | "sort" | "filter";
+}
+
+type OptionsType<T = any> = {
   extraParams?: Record<string, any>;
+  immediate?: boolean;
+  watchParams?: boolean;
   rowKey?: string;
+  hasSelectedRows?: T[];
   beforeFetch?: () => void;
-  transformAfterFetch?: (data: any, res?: any) => any;
-  afterFetch?: (res: any) => any;
-  handleMultiRes?: (res: any) => any;
+  transformAfterFetch?: (data: any[], res?: any) => T[];
+  afterFetch?: (res: T[]) => any;
+  handleMultiRes?: (res: T[]) => string[];
   fullRowsAjax?: any;
   emit?: any;
   hasSort?: boolean;
@@ -41,6 +61,8 @@ type OptionsType = {
 };
 const defaultOptions = {
   extraParams: {},
+  immediate: false,
+  watchParams: false,
   needFullSelect: false,
   hasPagination: true,
   hasSort: false,
@@ -57,13 +79,14 @@ const defaultOptions = {
 // 默认最大50
 export const defaultPageSizeOptions = ["10", "20", "50"];
 // 表格通用
-export const useTable = (
+export const useTable = <T extends Record<string, any> = any>(
   ajaxFn: Function | Ref<Function>,
-  extraOptions: Ref<OptionsType> | ComputedRef<OptionsType>
+  extraOptions: Ref<OptionsType<T>> | ComputedRef<OptionsType<T>>
 ) => {
   const loading = ref(false); // 通用请求loading
   const selectAllLoading = ref(false); // 全选请求loading
-  const dataSource = ref<any[]>([]); // 选择请求返回数据
+  const dataSource = ref<T[]>([]) as Ref<T[]>; // 选择请求返回数据
+  let latestRequestId = 0; // 防竞态请求序号
   const speedComponentsConfig = inject<Ref<GlobalConfig>>(
     SPEED_COMPONENTS_CONFIG_TOKEN,
     currentConfig as Ref<GlobalConfig>
@@ -93,19 +116,19 @@ export const useTable = (
     showTotal: (total: number) => `共${total}条`,
   });
   // 获取应用下的用户
-  const state = reactive<{
-    curPageKeys: string[];
-    selectedRowKeys: string[]; // 已选中keys -当前页
-    selectedRows: Record<string, any>[]; // 已选中rows -当前页
-    totalRows: any[]; // 全量条目
-    hasSelectedRows: any[]; // 已选择的条目
-  }>({
+  const state = reactive({
     curPageKeys: [],
     selectedRowKeys: [],
     selectedRows: [],
     totalRows: [],
     hasSelectedRows: [],
-  });
+  }) as {
+    curPageKeys: string[];
+    selectedRowKeys: string[]; // 已选中keys -当前页
+    selectedRows: T[]; // 已选中rows -当前页
+    totalRows: T[]; // 全量条目
+    hasSelectedRows: T[]; // 已选择的条目
+  };
 
   // 全选条目keys
   const totalKeys = computed(() => {
@@ -196,6 +219,7 @@ export const useTable = (
       backLoad: false,
     }
   ) {
+    const currentRequestId = ++latestRequestId;
     const ajaxFnVal = unref(ajaxFn);
     loading.value = true;
 
@@ -228,6 +252,10 @@ export const useTable = (
             }
           : baseParams
       );
+      // 已有更新的请求发出，丢弃过期响应
+      if (currentRequestId !== latestRequestId) {
+        return;
+      }
       if (transformRequestRes) {
         if (typeof transformRequestRes !== "function") {
           console.error("transformRequestRes应为一个函数");
@@ -236,10 +264,10 @@ export const useTable = (
         }
       }
       if (res && res?.success) {
-        loading.value = false;
+        const nextList = res?.data ?? [];
         // 防止删除 | 修改pageSize后 最后一页无数据的情况(提前一页请求，这里仅倒退一次)
         if (
-          dataSource.value.length === 0 &&
+          nextList.length === 0 &&
           pagination.value.current !== 1 &&
           !listOptions.backLoad
         ) {
@@ -273,16 +301,22 @@ export const useTable = (
         }
       }
     } catch (error) {
+      if (currentRequestId !== latestRequestId) {
+        return;
+      }
       // 新增异常的时候清空数组
       dataSource.value = [];
-      loading.value = false;
       console.error(error);
+    } finally {
+      if (currentRequestId === latestRequestId) {
+        loading.value = false;
+      }
     }
   }
   // 单条 / 当前页全选
   const onSelectChange = (
     selectedRowKeys: string[],
-    selectedRows: Record<string, string>[]
+    selectedRows: T[]
   ) => {
     console.log(selectedRowKeys, selectedRows);
     state.selectedRowKeys = selectedRowKeys;
@@ -301,24 +335,26 @@ export const useTable = (
   };
   // 表格变化（分页，搜索，排序）
   const handleTableChange = (
-    page: { pageSize?: number; current?: number },
-    filters: any,
-    sorter: any,
-    extra: any
+    page: TablePageParam,
+    filters?: Record<string, TableFilterValue>,
+    sorter?: TableSorterParam | TableSorterParam[],
+    extra?: TableChangeExtra
   ) => {
-    console.log(page, filters, sorter, extra);
     pagination.value.current = page.current || pagination.value.current;
     pagination.value.pageSize = page.pageSize || pagination.value.pageSize;
     if (filters) {
       tableHeaderFilters.value = filters;
     }
-    if (sorter) {
+    const singleSorter = Array.isArray(sorter) ? sorter[0] : sorter;
+    if (singleSorter) {
       tableHeaderSorter.value[String(options.value.sortFieldKey)] =
-        sorter.field;
+        singleSorter.field !== undefined ? String(singleSorter.field) : "";
       tableHeaderSorter.value[String(options.value.sortOrderKey)] =
-        options.value.sortValueMap?.[
-          sorter.order as keyof typeof options.value.sortValueMap
-        ];
+        (singleSorter.order &&
+          options.value.sortValueMap?.[
+            singleSorter.order as keyof typeof options.value.sortValueMap
+          ]) ||
+        "";
     }
     const action = extra?.action;
 
@@ -329,6 +365,20 @@ export const useTable = (
   const handleResizeColumn = (w: string | number, col: any) => {
     col.width = w;
   };
+  watch(
+    () => options.value.extraParams,
+    () => {
+      if (options.value.watchParams) {
+        getList();
+      }
+    },
+    { deep: true }
+  );
+  onMounted(() => {
+    if (options.value.immediate) {
+      getList();
+    }
+  });
   return {
     state,
     totalCheckStatus,
